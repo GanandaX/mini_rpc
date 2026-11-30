@@ -85,12 +85,12 @@ void RpcClient::disconnect() {
   tcpClient_.disconnect();
 
   if (status_ != Status::kConnected && status_ != Status::kConnecting) {
-    failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connect closed");
+    failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connection closed");
   } else if (status_ == Status::kConnected) {
     status_ = Status::kDisconnecting;
   } else if (status_ == Status::kConnecting) {
     status_ = Status::kDisconnected;
-    failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connect closed");
+    failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connection closed");
   }
 }
 
@@ -249,10 +249,10 @@ void RpcClient::onConnection(const TcpConnectionPtr &conn) {
     conn_.reset();
 
     if (manualDisconnection_) {
-      failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connect closed");
+      failAllPendingRequests(RpcErrorCode::CONNECTION_CLOSED, "connection closed");
     } else {
       failAllDisreconnectRequests(RpcErrorCode::CONNECTION_CLOSED,
-                                  "connect closed");
+                                  "connection closed");
     }
     clearIgnoredResponseRequests();
 
@@ -321,7 +321,7 @@ void RpcClient::onConnectionError(int errorCode) {
   conn_.reset();
   status_ = Status::kDisconnected;
   failAllDisreconnectRequests(RpcErrorCode::CONNECTION_UNAVAILABLE,
-                              "connection error");
+                              "connection unavailable");
   clearIgnoredResponseRequests();
   if (connectionErrorCallback_) {
     connectionErrorCallback_(errorCode);
@@ -621,7 +621,7 @@ void RpcClient::callInLoop(
 
   if (errorCode == RpcErrorCode::NO_ERROR) {
     errorCode = RpcErrorCode::CONNECTION_UNAVAILABLE;
-    errorMessage = "connection not connected";
+    errorMessage = "connection unavailable";
   }
 
   RpcResponse response(requestId, ResponseResult::kUnsuccess, errorCode, "",

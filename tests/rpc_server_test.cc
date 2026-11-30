@@ -1042,7 +1042,7 @@ void rpc_client_does_not_timeout_when_timeout_is_zero_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
 
             ++connectionCloseCallbackCount;
             connectionCloseReported = true;
@@ -1780,7 +1780,7 @@ void rpc_client_reconnects_after_connection_closes_and_allows_new_call_test() {
                       assert(response.getResponseResult() ==
                              ResponseResult::kUnsuccess);
                       assert(response.getPayload().empty());
-                      assert(response.getErrorMessage() == "connect closed");
+                      assert(response.getErrorMessage() == "connection closed");
                       ++clientRpcRoundUnsuccess;
                     });
       }
@@ -2068,7 +2068,7 @@ void rpc_client_rejects_call_when_max_pending_requests_is_reached_test() {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getErrorCode() == RpcErrorCode::CONNECTION_CLOSED);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
 
             ++pendingRequestClosed;
           });
@@ -3537,7 +3537,7 @@ void rpc_client_closes_connection_for_malformed_response_test() {
             loop.assertInLoopThread();
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
 
             ++failCallbackCount;
           },
@@ -4180,7 +4180,7 @@ void rpc_server_handles_async_reply_after_client_disconnects_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     ++rpcRoundError;
                   });
     } else {
@@ -4299,7 +4299,7 @@ void rpc_server_safely_handles_async_reply_after_server_destruction_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     ++rpcRoundError;
                   });
     } else {
@@ -6040,7 +6040,7 @@ void rpc_client_closes_connection_for_unsupported_protocol_version_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     ++requestCallbackCount;
                   });
     } else {
@@ -6235,7 +6235,7 @@ void rpc_client_closes_connection_for_unexpected_request_message_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     ++requestCallbackCount;
                   });
     } else {
@@ -6765,7 +6765,7 @@ void rpc_client_closes_connection_for_response_exceeding_message_size_limit_test
       client.call("service", "method", "", [&](const RpcResponse &response) {
         assert(response.getResponseResult() == ResponseResult::kUnsuccess);
         assert(response.getPayload().empty());
-        assert(response.getErrorMessage() == "connect closed");
+        assert(response.getErrorMessage() == "connection closed");
 
         ++requestCallbackCount;
       });
@@ -7134,7 +7134,7 @@ void rpc_client_fails_request_when_resend_budget_is_exhausted_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++rpcErrorCallbackCount;
             client.disconnect();
           },
@@ -7305,7 +7305,7 @@ void rpc_client_resends_only_opted_in_requests_after_disconnect_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     assert(connected == 1);
                     ++rpcErrorCallbackCount;
                   });
@@ -7455,7 +7455,7 @@ void rpc_client_does_not_resend_request_canceled_while_waiting_for_reconnect_tes
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     assert(connected == 1);
                     client.cancel(secondRequestId);
                     ++connectionClosedCallbackCount;
@@ -7612,7 +7612,7 @@ void rpc_client_fails_waiting_requests_on_manual_disconnect_test() {
                     assert(response.getResponseResult() ==
                            ResponseResult::kUnsuccess);
                     assert(response.getPayload().empty());
-                    assert(response.getErrorMessage() == "connect closed");
+                    assert(response.getErrorMessage() == "connection closed");
                     assert(connected == 1);
                     client.disconnect();
                     ++firstRequestClosedCallbackCount;
@@ -7623,7 +7623,7 @@ void rpc_client_fails_waiting_requests_on_manual_disconnect_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++secondRequestClosedCallbackCount;
           },
           std::chrono::milliseconds(500), true, std::chrono::milliseconds(500));
@@ -7633,7 +7633,7 @@ void rpc_client_fails_waiting_requests_on_manual_disconnect_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++thirdRequestClosedCallbackCount;
           },
           std::chrono::milliseconds(500), true,
@@ -8072,7 +8072,7 @@ void rpc_client_respects_configured_resend_limit_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++unsuccessRequestCallbackCount;
             client.disconnect();
           },
@@ -8214,7 +8214,7 @@ void rpc_client_uses_per_call_resend_limit_over_default_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++unsuccessRequestCallbackCount;
             client.disconnect();
           },
@@ -8332,7 +8332,7 @@ void rpc_client_disables_resend_when_per_call_limit_is_zero_test() {
           [&](const RpcResponse &response) {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++unsuccessRequestCallbackCount;
             client.disconnect();
           },
@@ -8642,7 +8642,7 @@ void rpc_server_waits_for_running_task_before_stop_complete_test() {
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getErrorCode() == RpcErrorCode::CONNECTION_CLOSED);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++requestCallback;
           });
     } else {
@@ -9145,7 +9145,7 @@ void rpc_server_cancels_pending_request_and_closes_connection_at_grace_deadline_
             assert(response.getResponseResult() == ResponseResult::kUnsuccess);
             assert(response.getErrorCode() == RpcErrorCode::CONNECTION_CLOSED);
             assert(response.getPayload().empty());
-            assert(response.getErrorMessage() == "connect closed");
+            assert(response.getErrorMessage() == "connection closed");
             ++requestCallback;
           });
     } else {

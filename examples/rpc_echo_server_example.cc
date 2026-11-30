@@ -8,7 +8,8 @@
 
 int main(int argc, char *argv[]) {
   uint16_t port = 0;
-  if (argc == 2) {
+  bool startHandlerLog = false;
+  if (argc == 2 || argc == 3) {
     int value = std::stoi(std::string(argv[1]));
     if (value < 0 || value > 65535) {
       std::cerr << "usage: ./rpc_echo_server_example port(0-65535)"
@@ -16,6 +17,10 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     port = value;
+
+    if (argc == 3 && std::string(argv[2]) == "--log-requests") {
+      startHandlerLog = true;
+    }
   } else {
     port = 0;
   }
@@ -60,38 +65,53 @@ int main(int argc, char *argv[]) {
   EventLoop loop;
   RpcServer server(&loop, serverFd);
 
+  port = serverAddr.port();
+
   bool registered = server.registerMethod(
       "service", "echo",
-      [&](const std::string &payload) -> RpcServer::RpcResult {
+      [&, port,
+       startHandlerLog](const std::string &payload) -> RpcServer::RpcResult {
+        if (startHandlerLog) {
+          std::cout << "port=" << port << " received=" << payload << std::endl;
+        }
+
         return {ResponseResult::kSuccess, payload, ""};
       });
   assert(registered);
 
   registered = server.registerAsyncMethod(
       "service", "async_echo",
-      [&](const std::string &payload, RpcCancellationToken cancellation,
-          RpcServer::RpcReply reply) {
+      [&, port, startHandlerLog](const std::string &payload,
+                                 RpcCancellationToken cancellation,
+                                 RpcServer::RpcReply reply) {
         if (cancellation.isCanceled()) {
           return;
         }
 
+        if (startHandlerLog) {
+          std::cout << "port=" << port << " received=" << payload << std::endl;
+        }
         reply({ResponseResult::kSuccess, payload, ""});
       });
   assert(registered);
 
   registered = server.registerAsyncMethod(
       "service", "async_echo_2",
-      [&](const std::string &payload, RpcCancellationToken cancellation,
-          RpcServer::RpcReply reply) {
-        loop.runAfter(
-            std::chrono::milliseconds(500),
-            [payload, cancellation, reply = std::move(reply)]() mutable {
-              if (cancellation.isCanceled()) {
-                return;
-              }
+      [&, port](const std::string &payload, RpcCancellationToken cancellation,
+                RpcServer::RpcReply reply) {
+        loop.runAfter(std::chrono::milliseconds(500),
+                      [payload, cancellation, reply = std::move(reply), port,
+                       startHandlerLog]() mutable {
+                        if (cancellation.isCanceled()) {
+                          return;
+                        }
 
-              reply({ResponseResult::kSuccess, payload, ""});
-            });
+                        if (startHandlerLog) {
+                          std::cout << "port=" << port
+                                    << " received=" << payload << std::endl;
+                        }
+                        reply({ResponseResult::kSuccess, payload, ""});
+                      });
       });
   assert(registered);
 

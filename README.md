@@ -77,6 +77,55 @@ pid: 311062
 第二个终端
 ```
 
+
+***
+
+### 集群测试
+```txt
+目前 `cluster`采用轮询为 `request` 分配对应的 `server` 去调用
+```
+
+```bash
+# 分别在两个终端启动server
+# 终端 1
+./build/rpc_echo_server_example 9001 --log-requests
+
+#终端 2
+./build/rpc_echo_server_example 9002 --log-requests
+```
+```bash
+#终端 3：运行集群客户端
+./build/rpc_cluster_client_example 127.0.0.1 9001 127.0.0.1 9002
+```
+
+```bash
+# 终端 1
+port=9001 received=1
+port=9001 received=3
+
+# 终端 2
+port=9002 received=2
+port=9002 received=4
+```
+
+假设 `A`、`B` 两个实例均已连接。`A` 收到 `R1` 后，如果客户端在等待响应期间观察到 `A` 断线，`R1` 的回调会收到一次失败结果，错误码为 `RpcErrorCode::CONNECTION_CLOSED`。集群不会将 `R1` 重发给 `B`。
+
+在只有 `B` 在线期间，新发起的请求都会交给 `B`。如果已开启自动重连，`A` 重新连接后会再次参与新请求的轮询。
+
+
+
+`RpcClusterClient` 的 `call()`、`cancel()` 和 `stop()` 都应在构造时传入的 `EventLoop` 所属线程中调用。对于已经启动的客户端，调用 `stop()` 后应保持对象存活，直到停止完成回调被触发。调用者可以在该回调中安全销毁客户端。
+
+构造 RpcClusterClient 时，调用方提供一组非空、无重复的实例地址，地址列表在构造后固定。对于通过集群调用的每个 service/method，组内所有实例都应支持该方法，并使用一致的请求和响应格式。
+
+stop() 会对各实例连接发起 TCP 优雅关闭。集群会等待所有连接断开，并处理完待完成的调用，再触发停止完成回调。如果某个对端收到半关闭通知后一直保持连接，停止完成回调就可能一直等不到。`stop()` 本身没有强制关闭期限。
+
+集群运行期间，如果所有实例都已断线，新调用会先返回 callId，随后其完成回调收到 RpcErrorCode::CONNECTION_UNAVAILABLE。即使开启了自动重连，这次调用也不会排队等候或在重连后补发。实例恢复后，只有之后发起的新调用才会参与轮询；若只有一个实例恢复，新调用都会发给它。
+
+每次调用 call() 获得的非零 callId 在当前 RpcClusterClient 内唯一。要取消这次调用，请将该 callId 传给同一实例的 cancel()。调用编号耗尽后，后续 call() 均返回 0，并在各自的完成回调中报告 RpcErrorCode::RESOURCE_EXHAUSTED。
+
+call() 的最后一个参数 responseTimeout 只对本次调用生效，默认值 0ms 表示禁用响应超时。若调用在指定时限到达时仍在等待响应，其完成回调会收到 RpcErrorCode::REQUEST_TIMEOUT，其他调用继续按各自的配置执行。
+
 ## 基本用法
 
 ### 服务端
@@ -396,7 +445,7 @@ client.add(1, 2, [&](AddResult result) {
 - 超时 callback 收到失败响应；
 - 迟到响应会被忽略；
 - 真正未知的 response requestId 会关闭连接；
-- 意外断线时，允许重发且还有剩余机会的请求保留等待重连，其余请求收到 "connect closed"；主动 disconnect() 不保留请求等待重发。
+- 意外断线时，允许重发且还有剩余机会的请求保留等待重连，其余请求收到 "connection closed"；主动 disconnect() 不保留请求等待重发。
 - 仅调用 enableRetry() 只开启 TCP 自动重连；RPC 重发需要另外配置。
 - 默认超时为永不超时
 - 当超过pending上限后直接调用回调函数并提示请求失败

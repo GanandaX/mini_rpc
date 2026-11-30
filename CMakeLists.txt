@@ -12,6 +12,7 @@ add_library(mini_rpc
         src/RpcServer.cc
         src/RpcClient.cc
         src/TaskThreadPool.cc
+        src/RpcClusterClient.cc
 )
 
 target_include_directories(mini_rpc PUBLIC
@@ -42,6 +43,7 @@ add_example(rpc_echo_server_example)
 add_example(rpc_echo_client_example)
 add_example(rpc_calculator_example)
 add_example(rpc_echo_benchmark)
+add_example(rpc_cluster_client_example)
 
 
 include(CTest)
@@ -55,6 +57,7 @@ if (BUILD_TESTING)
     add_mini_test(rpc_message_test)
     add_mini_test(rpc_server_test)
     add_mini_test(task_thread_pool_test)
+    add_mini_test(rpc_cluster_client_test)
 endif ()
 
 

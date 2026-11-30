@@ -32,6 +32,8 @@ public:
 
   explicit RpcClusterClient(EventLoop *loop, std::vector<InetAddress> address);
 
+  std::optional<size_t> addEndpoint(InetAddress address);
+
   void connect();
 
   uint64_t call(
@@ -73,10 +75,13 @@ private:
 
   void callFinished(uint64_t callId, const RpcResponse &response);
 
+  size_t appendEndpoint(const InetAddress &address);
+
 private:
   std::shared_ptr<void> lifetimeToken_ = std::make_shared<bool>(true);
 
   State state_ = State::kCreated;
+  bool connectionRetry = false;
   uint64_t nextCallId_ = 1;
   size_t pendingRejectedCallbacks_ = 0;
   size_t nextEndpointIndex_ = 0;

@@ -25,19 +25,38 @@ RpcClusterClient::RpcClusterClient(EventLoop *loop,
   endpoints_.reserve(addressSet.size());
 
   for (auto &addr : address) {
-    struct Endpoint endPoint{addr, std::make_unique<RpcClient>(baseLoop_, addr),
-                             std::weak_ptr<TcpConnection>()};
-    endPoint.client->setConnectionCallback(
-        [this, index = endpoints_.size()](const TcpConnectionPtr &conn) {
-          onEndpointConnection(index, conn);
-        });
-    endPoint.client->setConnectionErrorCallback(
-        [this, index = endpoints_.size()](int error) {
-          onEndpointError(index, error);
-        });
-
-    endpoints_.emplace_back(std::move(endPoint));
+    appendEndpoint(addr);
   }
+}
+
+std::optional<size_t> RpcClusterClient::addEndpoint(InetAddress address) {
+  assert(baseLoop_->isInLoopThread());
+  if (address.port() == 0 || state_ == State::kStopping ||
+      state_ == State::kStopped) {
+    return std::nullopt;
+  }
+
+  auto addressStr = address.toIpPort();
+  for (auto &endpoint : endpoints_) {
+    if (addressStr == endpoint.address.toIpPort()) {
+      return std::nullopt;
+    }
+  }
+
+  auto index = appendEndpoint(address);
+
+  std::weak_ptr<void> weakLifetimeToken = lifetimeToken_;
+  if (state_ == State::kRunning) {
+    baseLoop_->queueInLoop([&, index, weakLifetimeToken]() {
+      if (!weakLifetimeToken.lock() || state_ != State::kRunning) {
+        return;
+      }
+
+      endpoints_[index].client->connect();
+    });
+  }
+
+  return index;
 }
 
 void RpcClusterClient::connect() {
@@ -47,11 +66,12 @@ void RpcClusterClient::connect() {
   }
 
   state_ = State::kRunning;
-  for (auto &endpoint : endpoints_) {
+  size_t n = endpoints_.size();
+  for (size_t i = 0; i < n; ++i) {
     if (state_ != State::kRunning) {
       return;
     }
-    endpoint.client->connect();
+    endpoints_[i].client->connect();
   }
 }
 
@@ -158,7 +178,8 @@ void RpcClusterClient::cancel(uint64_t callId) {
     return;
   }
 
-  endpoints_[requestFindRes->second.endpointIndex.value()].client->cancel(requestFindRes->second.childRequestId.value());
+  endpoints_[requestFindRes->second.endpointIndex.value()].client->cancel(
+      requestFindRes->second.childRequestId.value());
 }
 
 size_t RpcClusterClient::readyCount() const {
@@ -188,6 +209,7 @@ void RpcClusterClient::enableRetry() {
     return;
   }
 
+  connectionRetry = true;
   for (auto &endpoint : endpoints_) {
     endpoint.client->enableRetry();
   }
@@ -195,6 +217,7 @@ void RpcClusterClient::enableRetry() {
 
 void RpcClusterClient::disableRetry() {
   assert(baseLoop_->isInLoopThread());
+  connectionRetry = false;
   for (auto &endpoint : endpoints_) {
     endpoint.client->disableRetry();
   }
@@ -337,4 +360,26 @@ void RpcClusterClient::callFinished(uint64_t callId, const RpcResponse &resp) {
   }
 
   callback(response);
+}
+
+size_t RpcClusterClient::appendEndpoint(const InetAddress &address) {
+  size_t index = endpoints_.size();
+
+  struct Endpoint endPoint{address,
+                           std::make_unique<RpcClient>(baseLoop_, address),
+                           std::weak_ptr<TcpConnection>()};
+
+  if (connectionRetry) {
+    endPoint.client->enableRetry();
+  }
+  endPoint.client->setConnectionCallback(
+      [this, index](const TcpConnectionPtr &conn) {
+        onEndpointConnection(index, conn);
+      });
+  endPoint.client->setConnectionErrorCallback(
+      [this, index](int error) { onEndpointError(index, error); });
+
+  endpoints_.emplace_back(std::move(endPoint));
+
+  return index;
 }

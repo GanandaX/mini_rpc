@@ -18,6 +18,7 @@ private:
   };
 
   struct Endpoint {
+    bool removing;
     InetAddress address;
     std::unique_ptr<RpcClient> client;
     std::weak_ptr<TcpConnection> connection;
@@ -33,6 +34,10 @@ public:
   explicit RpcClusterClient(EventLoop *loop, std::vector<InetAddress> address);
 
   std::optional<size_t> addEndpoint(InetAddress address);
+
+  bool removeEndpoint(size_t endpointIndex);
+
+  bool updateEndpoints(const std::vector<InetAddress> &addresses);
 
   void connect();
 
@@ -77,11 +82,14 @@ private:
 
   size_t appendEndpoint(const InetAddress &address);
 
-private:
+  void queueDisconnectIfIdle(size_t endpointIndex);
+
+  void queueEndpointClientReset(size_t endpointIndex);
+
   std::shared_ptr<void> lifetimeToken_ = std::make_shared<bool>(true);
 
   State state_ = State::kCreated;
-  bool connectionRetry = false;
+  bool retryEnabled_ = false;
   uint64_t nextCallId_ = 1;
   size_t pendingRejectedCallbacks_ = 0;
   size_t nextEndpointIndex_ = 0;

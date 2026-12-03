@@ -1,4 +1,6 @@
 #include "RpcServer.h"
+#include "LengthHeaderCodec.h"
+
 #include <assert.h>
 #include <atomic>
 #include <map>

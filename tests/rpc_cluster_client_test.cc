@@ -1932,7 +1932,7 @@ void rpc_cluster_client_stops_without_endpoint_notifications_when_stopped_immedi
     if (index == 1) {
       if (connected[1]) {
         ++server2RequestUpCnt;
-      } else  {
+      } else {
         ++server2RequestDownCnt;
       }
     }
@@ -1967,6 +1967,1315 @@ void rpc_cluster_client_stops_without_endpoint_notifications_when_stopped_immedi
   assert(server2RequestConnectError == 0);
 }
 
+void rpc_cluster_client_drains_in_flight_request_when_endpoint_is_removed_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int secondRequestCallback = 0;
+  int thirdRequestCallback = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address, server2Address});
+
+  RpcServer::RpcReply firstReply = nullptr;
+
+  uint64_t firstCallId;
+  uint64_t secondCallId;
+  uint64_t thirdCallId;
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        firstReply = reply;
+
+        bool res = clusterClient.removeEndpoint(0);
+        assert(res);
+        assert(clusterClient.readyCount() == 1);
+
+        secondCallId = clusterClient.call(
+            "EchoService", "Echo", "2", [&](const RpcResponse &response) {
+              assert(response.getResponseResult() == ResponseResult::kSuccess);
+              assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+              assert(secondCallId == response.getRequestId());
+              assert(response.getPayload() == "server2|2");
+              ++secondRequestCallback;
+
+              if (thirdRequestCallback == 1) {
+                firstReply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+                            "server1|1", ""});
+              }
+            });
+
+        thirdCallId = clusterClient.call(
+            "EchoService", "Echo", "3", [&](const RpcResponse &response) {
+              assert(response.getResponseResult() == ResponseResult::kSuccess);
+              assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+              assert(thirdCallId == response.getRequestId());
+              assert(response.getPayload() == "server2|3");
+              ++thirdRequestCallback;
+
+              if (secondRequestCallback == 1) {
+                firstReply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+                            "server1|1", ""});
+              }
+            });
+      });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+
+  bool firstRoundCallsStarted = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (clusterClient.readyCount() == 2 && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload() == "server1|1");
+            ++firstRequestCallback;
+          });
+    }
+
+    if (index == 0 && !isConnected) {
+      assert(firstRequestCallback == 1);
+      clusterClient.stop();
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+    server_2.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 1);
+  assert(server2HandlerCnt == 2);
+  assert(firstRequestCallback == 1);
+  assert(secondRequestCallback == 1);
+  assert(thirdRequestCallback == 1);
+}
+
+void rpc_cluster_client_fails_pending_call_when_removing_endpoint_disconnects_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int secondRequestCallback = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address, server2Address});
+
+  uint64_t firstCallId;
+  uint64_t secondCallId;
+
+  server_1.registerAsyncMethod("EchoService", "Echo",
+                               [&](const std::string &payload,
+                                   RpcCancellationToken cancellation,
+                                   RpcServer::RpcReply reply) {
+                                 ++server1HandlerCnt;
+
+                                 bool res = clusterClient.removeEndpoint(0);
+                                 assert(res);
+                                 assert(clusterClient.readyCount() == 1);
+
+                                 loop.queueInLoop([&]() {
+                                   server_1.stop(std::chrono::milliseconds(0));
+                                 });
+                               });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+
+  bool firstRoundCallsStarted = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (clusterClient.readyCount() == 2 && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kUnsuccess);
+            assert(response.getErrorCode() == RpcErrorCode::CONNECTION_CLOSED);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload().empty());
+            ++firstRequestCallback;
+
+            secondCallId = clusterClient.call(
+                "EchoService", "Echo", "2", [&](const RpcResponse &response) {
+                  assert(response.getResponseResult() ==
+                         ResponseResult::kSuccess);
+                  assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+                  assert(secondCallId == response.getRequestId());
+                  assert(response.getPayload() == "server2|2");
+                  ++secondRequestCallback;
+
+                  clusterClient.stop();
+                });
+          });
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_2.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 1);
+  assert(server2HandlerCnt == 1);
+  assert(firstRequestCallback == 1);
+  assert(secondRequestCallback == 1);
+}
+
+void rpc_cluster_client_disconnects_idle_endpoint_on_removal_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int clusterStopCnt = 0;
+  int connectionAUpCnt = 0;
+  int connectionADownCnt = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+
+  clusterClient.setEndpointConnectionCallback(
+      [&](size_t index, bool isConnected) {
+        if (index == 0) {
+          if (isConnected) {
+            ++connectionAUpCnt;
+            assert(clusterClient.readyCount() == 1);
+
+            bool removed = clusterClient.removeEndpoint(0);
+            assert(removed);
+            assert(clusterClient.readyCount() == 0);
+          } else {
+            ++connectionADownCnt;
+            clusterClient.stop();
+          }
+        }
+      });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(connectionAUpCnt == 1);
+  assert(connectionADownCnt == 1);
+}
+
+void rpc_cluster_client_skips_endpoint_removed_before_connect_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int aConnectionNotificationCount = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address, server2Address});
+
+  uint64_t firstCallId;
+
+  bool removed = clusterClient.removeEndpoint(0);
+  assert(removed);
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server1|").append(payload), ""});
+      });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+
+  bool firstRoundCallsStarted = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (index == 1 && isConnected && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      assert(clusterClient.readyCount() == 1);
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload() == "server2|1");
+            ++firstRequestCallback;
+
+            clusterClient.stop();
+          });
+    }
+
+    if (index == 0) {
+      ++aConnectionNotificationCount;
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+    server_2.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 0);
+  assert(server2HandlerCnt == 1);
+  assert(firstRequestCallback == 1);
+  assert(aConnectionNotificationCount == 0);
+}
+
+void rpc_cluster_client_skips_connect_when_added_endpoint_is_immediately_removed_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int bConnectionNotificationCount = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  uint64_t firstCallId;
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server1|").append(payload), ""});
+      });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+
+  bool firstRoundCallsStarted = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (index == 0 && isConnected && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      assert(clusterClient.readyCount() == 1);
+
+      std::optional<size_t> endpointIndex =
+          clusterClient.addEndpoint(server2Address);
+      assert(endpointIndex.has_value());
+      bool removed = clusterClient.removeEndpoint(endpointIndex.value());
+      assert(removed);
+
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload() == "server1|1");
+            ++firstRequestCallback;
+
+            clusterClient.stop();
+          });
+    }
+
+    if (index == 1) {
+      ++bConnectionNotificationCount;
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+    server_2.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 1);
+  assert(server2HandlerCnt == 0);
+  assert(firstRequestCallback == 1);
+  assert(bConnectionNotificationCount == 0);
+}
+void rpc_cluster_client_readds_same_address_with_new_index_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int firstRequestCallback = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  uint64_t firstCallId;
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server1|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+
+  bool firstRoundCallsStarted = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (index == 0 && isConnected && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      assert(clusterClient.readyCount() == 1);
+
+      bool removed = clusterClient.removeEndpoint(0);
+      assert(removed);
+      assert(clusterClient.readyCount() == 0);
+
+      std::optional<size_t> endpointIndex =
+          clusterClient.addEndpoint(server1Address);
+      assert(endpointIndex.has_value() && endpointIndex.value() == 1);
+    }
+
+    if (index == 1 && isConnected) {
+      bool removed = clusterClient.removeEndpoint(0);
+      assert(!removed);
+      assert(clusterClient.readyCount() == 1);
+
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload() == "server1|1");
+            ++firstRequestCallback;
+
+            clusterClient.stop();
+          });
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 1);
+  assert(firstRequestCallback == 1);
+}
+
+void rpc_cluster_client_rejects_duplicate_update_without_changing_endpoints_test() {
+  EventLoop loop;
+
+  InetAddress server1Address("127.0.0.1", 1);
+  InetAddress server2Address("127.0.0.1", 2);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  bool updateEndpointsRes =
+      clusterClient.updateEndpoints({server2Address, server2Address});
+  assert(!updateEndpointsRes);
+
+  bool remove0EndpointRes = clusterClient.removeEndpoint(0);
+  assert(remove0EndpointRes);
+
+  std::optional<size_t> server2EndpointIndex =
+      clusterClient.addEndpoint(server2Address);
+  assert(server2EndpointIndex.has_value() && server2EndpointIndex.value() == 1);
+}
+
+void rpc_cluster_client_updates_endpoints_before_connect_test() {
+  EventLoop loop;
+
+  InetAddress server1Address("127.0.0.1", 1);
+  InetAddress server2Address("127.0.0.1", 2);
+  InetAddress server3Address("127.0.0.1", 3);
+  RpcClusterClient clusterClient(&loop, {server1Address, server2Address});
+
+  bool updateEndpointsRes =
+      clusterClient.updateEndpoints({server2Address, server3Address});
+  assert(updateEndpointsRes);
+
+  bool remove0EndpointRes = clusterClient.removeEndpoint(0);
+  assert(!remove0EndpointRes);
+
+  std::optional<size_t> server2EndpointIndex =
+      clusterClient.addEndpoint(server2Address);
+  assert(!server2EndpointIndex.has_value());
+  std::optional<size_t> server3EndpointIndex =
+      clusterClient.addEndpoint(server3Address);
+  assert(!server3EndpointIndex.has_value());
+
+  bool remove1EndpointRes = clusterClient.removeEndpoint(1);
+  assert(remove1EndpointRes);
+  std::optional<size_t> server2SecondTimesEndpointIndex =
+      clusterClient.addEndpoint(server2Address);
+  assert(server2SecondTimesEndpointIndex.has_value() &&
+         server2SecondTimesEndpointIndex.value() == 3);
+
+  bool remove2EndpointRes = clusterClient.removeEndpoint(2);
+  assert(remove2EndpointRes);
+  std::optional<size_t> server3SecondTimesEndpointIndex =
+      clusterClient.addEndpoint(server3Address);
+  assert(server3SecondTimesEndpointIndex.has_value() &&
+         server3SecondTimesEndpointIndex.value() == 4);
+}
+
+void rpc_cluster_client_updates_running_endpoints_without_reconnecting_retained_endpoint_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int server3StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int server3HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int secondRequestCallback = 0;
+  int thirdRequestCallback = 0;
+  int server2DownCnt = 0;
+  int server2UpCnt = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server3Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+  assert(server3Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  InetAddress server3Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+  int server3BindRes =
+      ::bind(server3Fd,
+             reinterpret_cast<const sockaddr *>(server3Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+  assert(!server3BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+  bool server3NameRes = ::getsockname(
+      server3Fd, reinterpret_cast<sockaddr *>(server3Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+  assert(!server3NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcServer server_3(&loop, server3Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address, server2Address});
+
+  uint64_t firstCallId;
+  uint64_t secondCallId;
+  uint64_t thirdCallId;
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server1|").append(payload), ""});
+      });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  server_3.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server3HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server3|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt && server3StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_3.setStopCompleteCallback([&]() {
+    ++server3StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+  server_3.start();
+
+  bool firstRoundCallsStarted = false;
+  int server3UpCnt = 0;
+  std::array<bool, 3> connected{false, false, false};
+
+  auto maybeStop = [&]() {
+    if (firstRequestCallback && secondRequestCallback && thirdRequestCallback) {
+      assert(server2UpCnt == 1);
+      assert(server2DownCnt == 0);
+      clusterClient.stop();
+    }
+  };
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    connected.at(index) = isConnected;
+    if (connected[0] && connected[1] && !firstRoundCallsStarted) {
+      firstRoundCallsStarted = true;
+      assert(clusterClient.readyCount() == 2);
+
+      bool updateEndpointsRes =
+          clusterClient.updateEndpoints({server2Address, server3Address});
+      assert(updateEndpointsRes);
+      assert(clusterClient.readyCount() == 1);
+
+      updateEndpointsRes =
+          clusterClient.updateEndpoints({server2Address, server3Address});
+      assert(updateEndpointsRes);
+      assert(clusterClient.readyCount() == 1);
+
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload() == "server2|1");
+            ++firstRequestCallback;
+
+            maybeStop();
+          });
+    }
+
+    if (index == 1) {
+      if (isConnected) {
+        ++server2UpCnt;
+      } else {
+        ++server2DownCnt;
+      }
+    }
+
+    if (index == 2 && isConnected) {
+      ++server3UpCnt;
+    }
+
+    if (index == 2 && isConnected && server3UpCnt == 1) {
+      assert(clusterClient.readyCount() == 2);
+
+      secondCallId = clusterClient.call(
+          "EchoService", "Echo", "2", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(secondCallId == response.getRequestId());
+            assert(response.getPayload() == "server3|2");
+            ++secondRequestCallback;
+
+            maybeStop();
+          });
+
+      thirdCallId = clusterClient.call(
+          "EchoService", "Echo", "3", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(thirdCallId == response.getRequestId());
+            assert(response.getPayload() == "server2|3");
+            ++thirdRequestCallback;
+
+            maybeStop();
+          });
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+    server_2.stop(std::chrono::milliseconds(0));
+    server_3.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(server3StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 0);
+  assert(server2HandlerCnt == 2);
+  assert(server3HandlerCnt == 1);
+  assert(firstRequestCallback == 1);
+  assert(secondRequestCallback == 1);
+  assert(thirdRequestCallback == 1);
+  assert(server2UpCnt == 1);
+  assert(server2DownCnt == 1);
+  assert(server3UpCnt == 1);
+}
+
+void rpc_cluster_client_recovers_after_empty_endpoint_update_test() {
+  EventLoop loop;
+
+  int server1StopCnt = 0;
+  int server2StopCnt = 0;
+  int clusterStopCnt = 0;
+  int server1HandlerCnt = 0;
+  int server2HandlerCnt = 0;
+  int firstRequestCallback = 0;
+  int secondRequestCallback = 0;
+  int server1UpCnt = 0;
+  int server1DownCnt = 0;
+  int server2UpCnt = 0;
+  int server2DownCnt = 0;
+
+  int server1Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  int server2Fd = ::socket(AF_INET, SOCK_STREAM, 0);
+
+  assert(server1Fd >= 0);
+  assert(server2Fd >= 0);
+
+  InetAddress server1Address("127.0.0.1", 0);
+  InetAddress server2Address("127.0.0.1", 0);
+  socklen_t addressLen = sizeof(sockaddr_in);
+  int server1BindRes =
+      ::bind(server1Fd,
+             reinterpret_cast<const sockaddr *>(server1Address.getSockAddr()),
+             addressLen);
+  int server2BindRes =
+      ::bind(server2Fd,
+             reinterpret_cast<const sockaddr *>(server2Address.getSockAddr()),
+             addressLen);
+
+  assert(!server1BindRes);
+  assert(!server2BindRes);
+
+  bool server1NameRes = ::getsockname(
+      server1Fd, reinterpret_cast<sockaddr *>(server1Address.getSockAddr()),
+      &addressLen);
+  bool server2NameRes = ::getsockname(
+      server2Fd, reinterpret_cast<sockaddr *>(server2Address.getSockAddr()),
+      &addressLen);
+
+  assert(!server1NameRes);
+  assert(!server2NameRes);
+
+  RpcServer server_1(&loop, server1Fd);
+  RpcServer server_2(&loop, server2Fd);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  uint64_t firstCallId;
+  uint64_t secondCallId;
+
+  server_1.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server1HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server1|").append(payload), ""});
+      });
+
+  server_2.registerAsyncMethod(
+      "EchoService", "Echo",
+      [&](const std::string &payload, RpcCancellationToken cancellation,
+          RpcServer::RpcReply reply) {
+        ++server2HandlerCnt;
+        reply({ResponseResult::kSuccess, RpcErrorCode::NO_ERROR,
+               std::string().append("server2|").append(payload), ""});
+      });
+
+  auto quitEvenLoop = [&]() {
+    if (server1StopCnt && server2StopCnt) {
+      loop.quit();
+    }
+  };
+  server_1.setStopCompleteCallback([&]() {
+    ++server1StopCnt;
+    quitEvenLoop();
+  });
+  server_2.setStopCompleteCallback([&]() {
+    ++server2StopCnt;
+    quitEvenLoop();
+  });
+  server_1.start();
+  server_2.start();
+
+  bool server1Up = false;
+  bool server2Up = false;
+
+  clusterClient.setEndpointConnectionCallback([&](size_t index,
+                                                  bool isConnected) {
+    if (isConnected) {
+      if (index == 0) {
+        ++server1UpCnt;
+      } else if (index == 1) {
+        ++server2UpCnt;
+      }
+    } else {
+      if (index == 0) {
+        ++server1DownCnt;
+      } else if (index == 1) {
+        ++server2DownCnt;
+      }
+    }
+
+    if (index == 0 && isConnected && !server1Up) {
+      server1Up = true;
+      assert(clusterClient.readyCount() == 1);
+
+      bool updateEndpointsRes = clusterClient.updateEndpoints({});
+      assert(updateEndpointsRes);
+      assert(clusterClient.readyCount() == 0);
+
+      firstCallId = clusterClient.call(
+          "EchoService", "Echo", "1", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kUnsuccess);
+            assert(response.getErrorCode() ==
+                   RpcErrorCode::CONNECTION_UNAVAILABLE);
+            assert(firstCallId == response.getRequestId());
+            assert(response.getPayload().empty());
+            ++firstRequestCallback;
+
+            bool updateEndpointsRes =
+                clusterClient.updateEndpoints({server2Address});
+            assert(updateEndpointsRes);
+            assert(clusterClient.readyCount() == 0);
+          });
+    }
+
+    if (index == 1 && isConnected && !server2Up) {
+      server2Up = true;
+      assert(clusterClient.readyCount() == 1);
+
+      secondCallId = clusterClient.call(
+          "EchoService", "Echo", "2", [&](const RpcResponse &response) {
+            assert(response.getResponseResult() == ResponseResult::kSuccess);
+            assert(response.getErrorCode() == RpcErrorCode::NO_ERROR);
+            assert(secondCallId == response.getRequestId());
+            assert(response.getPayload() == "server2|2");
+            ++secondRequestCallback;
+
+            clusterClient.stop();
+          });
+    }
+  });
+
+  clusterClient.setEndpointErrorCallback([&](size_t index, int error) {
+    std::cerr << "index: " << index << " connect error: " << strerror(error)
+              << std::endl;
+    std::abort();
+  });
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    server_1.stop(std::chrono::milliseconds(0));
+    server_2.stop(std::chrono::milliseconds(0));
+  });
+
+  clusterClient.connect();
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(server1StopCnt == 1);
+  assert(server2StopCnt == 1);
+  assert(clusterStopCnt == 1);
+  assert(server1HandlerCnt == 0);
+  assert(server2HandlerCnt == 1);
+  assert(firstRequestCallback == 1);
+  assert(secondRequestCallback == 1);
+  assert(server1UpCnt == 1);
+  assert(server1DownCnt == 1);
+  assert(server2UpCnt == 1);
+  assert(server2DownCnt == 1);
+}
+
+void rpc_cluster_client_rejects_endpoint_updates_during_and_after_stop_test() {
+  EventLoop loop;
+  int clusterStopCnt = 0;
+
+  InetAddress server1Address("127.0.0.1", 1);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    bool updateEndpointsRes = clusterClient.updateEndpoints({server1Address});
+    assert(!updateEndpointsRes);
+    loop.quit();
+  });
+
+  clusterClient.stop();
+  bool updateEndpointsRes = clusterClient.updateEndpoints({server1Address});
+  assert(!updateEndpointsRes);
+
+  loop.runAfter(std::chrono::milliseconds(1000), []() {
+    std::cout << __FILE__ << " (" << __LINE__ << ") test timeout" << std::endl;
+    std::abort();
+  });
+
+  loop.loop();
+
+  assert(clusterStopCnt == 1);
+}
+
+void rpc_cluster_client_rejects_zero_port_update_without_changing_endpoints_test() {
+  EventLoop loop;
+
+  InetAddress server1Address("127.0.0.1", 1);
+  InetAddress server2Address("127.0.0.1", 2);
+  InetAddress server3Address("127.0.0.1", 0);
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  bool updateEndpointsRes =
+      clusterClient.updateEndpoints({server2Address, server3Address});
+  assert(!updateEndpointsRes);
+
+  std::optional<size_t> endpointIndex =
+      clusterClient.addEndpoint(server1Address);
+  assert(!endpointIndex.has_value());
+
+  updateEndpointsRes = clusterClient.removeEndpoint(0);
+  assert(updateEndpointsRes);
+
+  endpointIndex = clusterClient.addEndpoint(server1Address);
+  assert(endpointIndex.has_value() && endpointIndex.value() == 1);
+}
+
 int main() {
   rpc_cluster_client_connects_to_two_endpoints_and_stops_test();
   rpc_cluster_client_stops_before_connect_test();
@@ -1983,4 +3292,16 @@ int main() {
   rpc_cluster_client_retries_added_endpoint_after_initial_connection_failure_test();
   rpc_cluster_client_round_robins_requests_after_adding_an_endpoint_test();
   rpc_cluster_client_stops_without_endpoint_notifications_when_stopped_immediately_after_add_test();
+  rpc_cluster_client_drains_in_flight_request_when_endpoint_is_removed_test();
+  rpc_cluster_client_fails_pending_call_when_removing_endpoint_disconnects_test();
+  rpc_cluster_client_disconnects_idle_endpoint_on_removal_test();
+  rpc_cluster_client_skips_endpoint_removed_before_connect_test();
+  rpc_cluster_client_skips_connect_when_added_endpoint_is_immediately_removed_test();
+  rpc_cluster_client_readds_same_address_with_new_index_test();
+  rpc_cluster_client_rejects_duplicate_update_without_changing_endpoints_test();
+  rpc_cluster_client_updates_endpoints_before_connect_test();
+  rpc_cluster_client_updates_running_endpoints_without_reconnecting_retained_endpoint_test();
+  rpc_cluster_client_recovers_after_empty_endpoint_update_test();
+  rpc_cluster_client_rejects_endpoint_updates_during_and_after_stop_test();
+  rpc_cluster_client_rejects_zero_port_update_without_changing_endpoints_test();
 }

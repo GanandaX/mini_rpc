@@ -44,6 +44,7 @@ add_example(rpc_echo_client_example)
 add_example(rpc_calculator_example)
 add_example(rpc_echo_benchmark)
 add_example(rpc_cluster_client_example)
+add_example(rpc_cluster_file_reload_example)
 
 
 include(CTest)

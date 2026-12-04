@@ -4,7 +4,10 @@
 #include "TcpServer.h"
 
 #include <array>
+#include <fstream>
 #include <memory>
+#include <stdlib.h>
+#include <unistd.h>
 
 int rpc_cluster_client_connects_to_two_endpoints_and_stops_test() {
   EventLoop loop;
@@ -3276,6 +3279,230 @@ void rpc_cluster_client_rejects_zero_port_update_without_changing_endpoints_test
   assert(endpointIndex.has_value() && endpointIndex.value() == 1);
 }
 
+void rpc_cluster_client_rejects_duplicate_endpoints_after_parsing_test() {
+  InetAddress server1Address("127.0.0.1", 1);
+
+  EventLoop loop;
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  char path[] = "/tmp/mini_rpc_endpoints_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+
+  int closeResult = ::close(fd);
+  assert(closeResult == 0);
+
+  auto first = clusterClient.reloadEndpointsFromFile(path);
+  assert(first);
+  auto restoredIndex = clusterClient.addEndpoint(server1Address);
+  assert(restoredIndex == 1);
+
+  {
+    std::ofstream out(path);
+    out << "\n\n";
+  }
+
+  auto second = clusterClient.reloadEndpointsFromFile(path);
+  assert(second);
+  bool stillRegistered = clusterClient.removeEndpoint(*restoredIndex);
+  assert(!stillRegistered);
+
+  {
+    std::ofstream out(path);
+    out << "127.0.0.1:09001\n";
+  }
+
+  auto third = clusterClient.reloadEndpointsFromFile(path);
+  assert(third);
+  const InetAddress expected("127.0.0.1", 9001);
+  auto duplicate = clusterClient.addEndpoint(expected);
+  assert(!duplicate.has_value());
+
+  {
+    std::ofstream output(path, std::ios::app);
+    output << "127.0.0.1:9001\n";
+  }
+
+  auto fourth = clusterClient.reloadEndpointsFromFile(path);
+  assert(!fourth);
+  duplicate = clusterClient.addEndpoint(expected);
+  assert(!duplicate.has_value());
+
+  int unlinkResult = ::unlink(path);
+  assert(unlinkResult == 0);
+
+  auto fifth = clusterClient.reloadEndpointsFromFile(path);
+  assert(!fifth);
+  duplicate = clusterClient.addEndpoint(expected);
+  assert(!duplicate.has_value());
+}
+
+void rpc_cluster_client_loads_endpoints_in_file_order_test() {
+  InetAddress server1Address("127.0.0.1", 1);
+
+  EventLoop loop;
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  char path[] = "/tmp/mini_rpc_endpoints_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+
+  int closeResult = ::close(fd);
+  assert(closeResult == 0);
+
+  {
+    std::ofstream out(path);
+    out << "127.0.0.1:9002\n\n127.0.0.1:9001";
+  }
+
+  bool reloaded = clusterClient.reloadEndpointsFromFile(path);
+  assert(reloaded);
+
+  const InetAddress firstInFile("127.0.0.1", 9002);
+  const InetAddress secondInFile("127.0.0.1", 9001);
+  auto firstDuplicate = clusterClient.addEndpoint(firstInFile);
+  auto secondDuplicate = clusterClient.addEndpoint(secondInFile);
+  assert(!firstDuplicate.has_value() && !secondDuplicate.has_value());
+
+  bool removedFirst = clusterClient.removeEndpoint(1);
+  assert(removedFirst);
+  auto firstReadded = clusterClient.addEndpoint(firstInFile);
+  assert(firstReadded == 3);
+
+  bool removedSecond = clusterClient.removeEndpoint(2);
+  assert(removedSecond);
+  auto secondReadded = clusterClient.addEndpoint(secondInFile);
+  assert(secondReadded == 4);
+
+  int unlinkResult = ::unlink(path);
+  assert(unlinkResult == 0);
+}
+
+void rpc_cluster_client_rejects_endpoint_file_with_embedded_nul_test() {
+  InetAddress server1Address("127.0.0.1", 1);
+
+  EventLoop loop;
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  char path[] = "/tmp/mini_rpc_endpoints_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+
+  int closeResult = ::close(fd);
+  assert(closeResult == 0);
+
+  {
+    std::ofstream out(path);
+    out << "127.0.0.1:9001\n";
+  }
+
+  auto first = clusterClient.reloadEndpointsFromFile(path);
+  assert(first);
+  const InetAddress expected("127.0.0.1", 9001);
+  auto duplicate = clusterClient.addEndpoint(expected);
+  assert(!duplicate.has_value());
+
+  {
+    std::ofstream out(path, std::ios::app);
+    const char invalidLine[] = "127.0.0.1\0abc:9002\n";
+    out.write(invalidLine, sizeof(invalidLine) - 1);
+  }
+
+  auto second = clusterClient.reloadEndpointsFromFile(path);
+  assert(!second);
+  duplicate = clusterClient.addEndpoint(expected);
+  assert(!duplicate.has_value());
+  auto newIndex = clusterClient.addEndpoint(InetAddress("127.0.0.1", 9002));
+  assert(newIndex == 2);
+
+  int unlinkResult = ::unlink(path);
+  assert(unlinkResult == 0);
+}
+
+void rpc_cluster_client_validates_endpoint_file_ports_test() {
+  InetAddress server1Address("127.0.0.1", 1);
+
+  EventLoop loop;
+
+  char path[] = "/tmp/mini_rpc_endpoints_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+
+  int closeResult = ::close(fd);
+  assert(closeResult == 0);
+
+  struct PortCase {
+    const char *text;
+    std::optional<uint16_t> expectedPort;
+  };
+
+  const PortCase cases[] = {
+      {"65535", 65535},    {"9001", 9001},          {"-1", std::nullopt},
+      {"0", std::nullopt}, {"65536", std::nullopt}, {"9001abc", std::nullopt},
+  };
+
+  for (auto &currentCase : cases) {
+    {
+      std::ofstream out(path);
+      out << "127.0.0.1:" << currentCase.text << "\n";
+    }
+
+    RpcClusterClient clusterClient(&loop, {server1Address});
+    bool reloaded = clusterClient.reloadEndpointsFromFile(path);
+    assert(reloaded == currentCase.expectedPort.has_value());
+    if (currentCase.expectedPort.has_value()) {
+      InetAddress expected("127.0.0.1", *currentCase.expectedPort);
+      auto duplicate = clusterClient.addEndpoint(expected);
+      assert(!duplicate.has_value());
+    }
+    bool originalStillRegistered = clusterClient.removeEndpoint(0);
+    assert(originalStillRegistered == !reloaded);
+  }
+
+  int unlinkResult = ::unlink(path);
+  assert(unlinkResult == 0);
+}
+
+void rpc_cluster_client_rejects_file_reload_after_stop_test() {
+  InetAddress server1Address("127.0.0.1", 1);
+
+  int clusterStopCnt = 0;
+
+  EventLoop loop;
+
+  char path[] = "/tmp/mini_rpc_endpoints_XXXXXX";
+  int fd = ::mkstemp(path);
+  assert(fd >= 0);
+
+  int closeResult = ::close(fd);
+  assert(closeResult == 0);
+
+  {
+    std::ofstream out(path);
+    out << "127.0.0.1:9002\n\n127.0.0.1:9001";
+  }
+
+  RpcClusterClient clusterClient(&loop, {server1Address});
+
+  clusterClient.setStopCompleteCallback([&]() {
+    ++clusterStopCnt;
+    bool reloaded = clusterClient.reloadEndpointsFromFile(path);
+    assert(!reloaded);
+    loop.quit();
+  });
+
+  bool reloaded = clusterClient.reloadEndpointsFromFile(path);
+  assert(reloaded);
+
+  clusterClient.stop();
+
+  loop.loop();
+  assert(clusterStopCnt == 1);
+
+  int unlinkResult = ::unlink(path);
+  assert(unlinkResult == 0);
+}
+
 int main() {
   rpc_cluster_client_connects_to_two_endpoints_and_stops_test();
   rpc_cluster_client_stops_before_connect_test();
@@ -3304,4 +3531,9 @@ int main() {
   rpc_cluster_client_recovers_after_empty_endpoint_update_test();
   rpc_cluster_client_rejects_endpoint_updates_during_and_after_stop_test();
   rpc_cluster_client_rejects_zero_port_update_without_changing_endpoints_test();
+  rpc_cluster_client_rejects_duplicate_endpoints_after_parsing_test();
+  rpc_cluster_client_loads_endpoints_in_file_order_test();
+  rpc_cluster_client_rejects_endpoint_file_with_embedded_nul_test();
+  rpc_cluster_client_validates_endpoint_file_ports_test();
+  rpc_cluster_client_rejects_file_reload_after_stop_test();
 }

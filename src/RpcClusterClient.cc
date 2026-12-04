@@ -1,7 +1,13 @@
 #include "RpcClusterClient.h"
 
+#include <arpa/inet.h>
+
+#include <charconv>
+#include <fstream>
+#include <iostream>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -14,7 +20,7 @@ RpcClusterClient::RpcClusterClient(EventLoop *loop,
     throw std::invalid_argument("address list is empty");
   }
 
-  std::set<std::string> addressSet;
+  std::unordered_set<std::string> addressSet;
   for (auto &addr : address) {
     assert(addr.port() != 0);
     std::string addrStr = addr.toIpPort();
@@ -345,6 +351,16 @@ void RpcClusterClient::setStopCompleteCallback(StopCompleteCallback cb) {
   stopCompleteCallback_ = std::move(cb);
 }
 
+bool RpcClusterClient::reloadEndpointsFromFile(const std::string &path) {
+  assert(baseLoop_->isInLoopThread());
+
+  auto addresses = loadEndpoints(path);
+  if (!addresses.has_value()) {
+    return false;
+  }
+  return updateEndpoints(*addresses);
+}
+
 void RpcClusterClient::onEndpointConnection(size_t index,
                                             const TcpConnectionPtr &conn) {
   assert(baseLoop_->isInLoopThread());
@@ -536,4 +552,74 @@ void RpcClusterClient::queueEndpointClientReset(size_t endpointIndex) {
 
     endpoint.client.reset();
   });
+}
+
+std::optional<std::vector<InetAddress>>
+RpcClusterClient::loadEndpoints(const std::string &path) {
+  std::ifstream input(path);
+  if (!input) {
+    return std::nullopt;
+  }
+
+  std::set<std::string> addressStrSet;
+  std::vector<InetAddress> addresses;
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.empty()) {
+      continue;
+    }
+
+    auto address = parseEndpointLine(line);
+    if (!address.has_value()) {
+      return std::nullopt;
+    }
+
+    if (!addressStrSet.insert(address.value().toIpPort()).second) {
+      return std::nullopt;
+    }
+
+    addresses.push_back(*address);
+  }
+
+  if (input.bad() || !input.eof()) {
+    return std::nullopt;
+  }
+
+  return addresses;
+}
+
+std::optional<InetAddress>
+RpcClusterClient::parseEndpointLine(const std::string &line) {
+  auto colon = line.find(':');
+
+  if (colon == std::string::npos || colon == 0 || colon + 1 == line.size() ||
+      line.find(':', colon + 1) != std::string::npos) {
+    return std::nullopt;
+  }
+
+  std::string ipStr = line.substr(0, colon);
+  std::string portStr = line.substr(colon + 1);
+
+  if (ipStr.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+
+  const char *end = portStr.data() + portStr.size();
+
+  unsigned int port = 0;
+  auto result = std::from_chars(portStr.data(), end, port);
+  if (result.ec != std::errc{} || result.ptr != end || port == 0 ||
+      port > 65535) {
+    return std::nullopt;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+
+  if (::inet_pton(AF_INET, ipStr.c_str(), &addr.sin_addr) != 1) {
+    return std::nullopt;
+  }
+
+  return InetAddress(addr);
 }

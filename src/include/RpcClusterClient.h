@@ -62,6 +62,8 @@ public:
 
   void setStopCompleteCallback(StopCompleteCallback cb);
 
+  bool reloadEndpointsFromFile(const std::string &path);
+
 private:
   RpcClusterClient(const RpcClusterClient &) = delete;
   RpcClusterClient &operator=(const RpcClusterClient &) = delete;
@@ -86,6 +88,12 @@ private:
 
   void queueEndpointClientReset(size_t endpointIndex);
 
+  std::optional<std::vector<InetAddress>>
+  loadEndpoints(const std::string &path);
+
+  std::optional<InetAddress> parseEndpointLine(const std::string &line);
+
+private:
   std::shared_ptr<void> lifetimeToken_ = std::make_shared<bool>(true);
 
   State state_ = State::kCreated;
